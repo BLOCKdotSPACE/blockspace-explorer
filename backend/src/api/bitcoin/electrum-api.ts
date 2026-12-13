@@ -6,7 +6,6 @@ import { IElectrumApi } from './electrum-api.interface';
 import BitcoinApi from './bitcoin-api';
 import logger from '../../logger';
 import crypto from 'crypto-js';
-import loadingIndicators from '../loading-indicators';
 import memoryCache from '../memory-cache';
 
 class BitcoindElectrsApi extends BitcoinApi implements AbstractBitcoinApi {
@@ -100,8 +99,6 @@ class BitcoindElectrsApi extends BitcoinApi implements AbstractBitcoinApi {
     }
 
     try {
-      loadingIndicators.setProgress('address-' + address, 0);
-
       const transactions: IEsploraApi.Transaction[] = [];
       const history = await this.$getScriptHashHistory(addressInfo.scriptPubKey);
       history.sort((a, b) => (b.height || 9999999) - (a.height || 9999999));
@@ -118,12 +115,10 @@ class BitcoindElectrsApi extends BitcoinApi implements AbstractBitcoinApi {
       for (let i = startingIndex; i < endIndex; i++) {
         const tx = await this.$getRawTransaction(history[i].tx_hash, false, true);
         transactions.push(tx);
-        loadingIndicators.setProgress('address-' + address, (i + 1) / endIndex * 100);
       }
 
       return transactions;
     } catch (e: any) {
-      loadingIndicators.setProgress('address-' + address, 100);
       throw new Error(typeof e === 'string' ? e : e && e.message || e);
     }
   }
@@ -174,8 +169,6 @@ class BitcoindElectrsApi extends BitcoinApi implements AbstractBitcoinApi {
 
   async $getScriptHashTransactions(scripthash: string, lastSeenTxId?: string): Promise<IEsploraApi.Transaction[]> {
     try {
-      loadingIndicators.setProgress('address-' + scripthash, 0);
-
       const transactions: IEsploraApi.Transaction[] = [];
       let history = memoryCache.get<IElectrumApi.ScriptHashHistory[]>('Scripthash_getHistory', scripthash);
       if (!history) {
@@ -199,12 +192,10 @@ class BitcoindElectrsApi extends BitcoinApi implements AbstractBitcoinApi {
       for (let i = startingIndex; i < endIndex; i++) {
         const tx = await this.$getRawTransaction(history[i].tx_hash, false, true);
         transactions.push(tx);
-        loadingIndicators.setProgress('address-' + scripthash, (i + 1) / endIndex * 100);
       }
 
       return transactions;
     } catch (e: any) {
-      loadingIndicators.setProgress('address-' + scripthash, 100);
       throw new Error(typeof e === 'string' ? e : e && e.message || e);
     }
   }
