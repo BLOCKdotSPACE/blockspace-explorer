@@ -62,8 +62,9 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
   @Input() overrideColors: ((tx: TxView) => Color) | null = null;
   // txid -> content URL (http path or blob SafeUrl); when set, media renders
   // inside each transaction's square as a DOM overlay above the WebGL canvas
-  // (pointer-events: none)
-  @Input() ordContentUrls: { [txid: string]: string | SafeUrl } | null = null;
+  // (pointer-events: none). A null URL means the content is still being
+  // fetched: the square shows a spinner over its fee colour.
+  @Input() ordContentUrls: { [txid: string]: string | SafeUrl | null } | null = null;
   @Output() txClickEvent = new EventEmitter<{ tx: TransactionStripped, keyModifier: boolean}>();
   @Output() txHoverEvent = new EventEmitter<string>();
   @Output() readyEvent = new EventEmitter();
@@ -106,7 +107,7 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
     direction: 'left',
   };
 
-  ordOverlays: { txid: string; left: number; top: number; size: number; src: string | SafeUrl; loaded?: boolean; native?: boolean }[] = [];
+  ordOverlays: { txid: string; left: number; top: number; size: number; src: string | SafeUrl | null; loaded?: boolean; native?: boolean }[] = [];
 
   searchText: string;
   searchSubscription: Subscription;
@@ -213,7 +214,7 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
     this.ordOverlays = overlays.slice(0, 600);
   }
 
-  onOrdOverlayLoaded(overlay: { src: string | SafeUrl; loaded?: boolean; native?: boolean }, event: Event): void {
+  onOrdOverlayLoaded(overlay: { src: string | SafeUrl | null; loaded?: boolean; native?: boolean }, event: Event): void {
     overlay.loaded = true;
     // Nothing is ever painted that the artwork didn't draw itself: SVGs are
     // re-rendered with the whole square as their viewport (the vector paints

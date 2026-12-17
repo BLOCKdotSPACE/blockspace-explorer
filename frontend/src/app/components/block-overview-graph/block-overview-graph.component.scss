@@ -56,6 +56,11 @@
     // themselves and cover this entirely)
     background: var(--box-bg);
 
+    // content still being fetched: keep the fee colour, spinner on top
+    &.pending {
+      background: transparent;
+    }
+
     img {
       position: absolute;
       left: 0;

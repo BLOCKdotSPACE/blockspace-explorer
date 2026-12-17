@@ -16,6 +16,10 @@ import { ElectrsApiService } from '@app/services/electrs-api.service';
 import { OrdApiService } from '@app/services/ord-api.service';
 import { parseTaproot } from '@app/shared/transaction.utils';
 
+// the graph lays at most 600 media tiles over a block
+const MAX_ORD_TILES = 600;
+const ORD_FETCH_CONCURRENCY = 6;
+
 @Component({
   selector: 'app-mempool-block-overview',
   templateUrl: './mempool-block-overview.component.html',
@@ -47,9 +51,14 @@ export class MempoolBlockOverviewComponent implements OnInit, OnDestroy, OnChang
 
   // txid -> blob URL of witness-decoded inscription content: unconfirmed txs
   // are unknown to ord, so the projected block decodes envelopes client-side
-  ordContentUrls: { [txid: string]: string | SafeUrl } = {};
+  // (null = fetch pending, the square shows a spinner)
+  ordContentUrls: { [txid: string]: string | SafeUrl | null } = {};
   private ordChecked: Set<string> = new Set();
   private ordBlobUrls: string[] = [];
+  private ordQueue: string[] = [];
+  private ordActive = 0;
+  private ordGeneration = 0;
+  private ordFlushTimer: any = null;
 
   constructor(
     public stateService: StateService,
@@ -122,6 +131,7 @@ export class MempoolBlockOverviewComponent implements OnInit, OnDestroy, OnChang
   ngOnChanges(changes): void {
     if (changes.index) {
       this.firstLoad = true;
+      this.resetOrdQueue();
       if (this.blockGraph) {
         this.blockGraph.clear(changes.index.currentValue > changes.index.previousValue ? this.chainDirection : this.poolDirection);
       }
@@ -138,48 +148,115 @@ export class MempoolBlockOverviewComponent implements OnInit, OnDestroy, OnChang
     this.blockSub.unsubscribe();
     this.timeLtrSubscription.unsubscribe();
     this.websocketService.stopTrackMempoolBlock();
+    this.ordGeneration++;
+    this.ordQueue = [];
+    clearTimeout(this.ordFlushTimer);
     this.ordBlobUrls.forEach((url) => URL.revokeObjectURL(url));
   }
 
-  // fetch + decode the largest inscription-flagged txs in this projected
-  // block so their content shows inside the transaction squares
+  // Fetch + decode the inscription-flagged txs in this projected block so
+  // their content shows inside the transaction squares. Every flagged tx is
+  // marked pending first (null -> a spinner on its square), then a small
+  // worker pool walks the queue, largest squares first.
   private refreshOrdContent(txs: TransactionStripped[], removed: string[] = []): void {
     let changed = false;
     for (const txid of removed) {
-      if (this.ordContentUrls[txid]) {
+      if (txid in this.ordContentUrls) {
         delete this.ordContentUrls[txid];
         changed = true;
       }
     }
-    if (changed) {
-      this.ordContentUrls = { ...this.ordContentUrls };
-      this.cd.markForCheck();
-    }
     const candidates = (txs || [])
       .filter((tx) => tx.flags && (BigInt(tx.flags) & TransactionFlags.inscription) && !this.ordChecked.has(tx.txid))
       .sort((a, b) => b.vsize - a.vsize)
-      .slice(0, 24);
+      .slice(0, MAX_ORD_TILES);
     for (const tx of candidates) {
       this.ordChecked.add(tx.txid);
-      this.electrsApiService.getTransaction$(tx.txid).subscribe((fullTx) => {
-        for (const vin of fullTx.vin || []) {
-          const script = vin.witness ? parseTaproot(vin.witness)?.scriptPath?.script : null;
-          if (!script || !script.includes('0063036f7264')) {
-            continue;
-          }
-          const inscriptions = this.ordApiService.decodeInscriptions(script) || [];
-          const insc = inscriptions.find((i) =>
-            (i.content_type_str || '').startsWith('image/') && i.body?.length && !i.is_cropped && !i.content_encoding_str);
-          if (insc) {
-            const blobUrl = URL.createObjectURL(new Blob([insc.body as BlobPart], { type: insc.content_type_str }));
-            this.ordBlobUrls.push(blobUrl);
-            this.ordContentUrls = { ...this.ordContentUrls, [tx.txid]: this.sanitizer.bypassSecurityTrustUrl(blobUrl) };
-            this.cd.markForCheck();
-            break;
-          }
-        }
+      this.ordContentUrls[tx.txid] = null;
+      this.ordQueue.push(tx.txid);
+      changed = true;
+    }
+    if (changed) {
+      this.flushOrdContent();
+    }
+    this.pumpOrdQueue();
+  }
+
+  private pumpOrdQueue(): void {
+    while (this.ordActive < ORD_FETCH_CONCURRENCY && this.ordQueue.length) {
+      const txid = this.ordQueue.shift();
+      if (this.ordContentUrls[txid] !== null) {
+        continue; // left the block (or the view moved on) while queued
+      }
+      const generation = this.ordGeneration;
+      this.ordActive++;
+      this.electrsApiService.getTransaction$(txid).subscribe({
+        next: (fullTx) => this.settleOrdContent(txid, generation, this.decodeOrdImage(fullTx)),
+        error: () => this.settleOrdContent(txid, generation, null, true),
       });
     }
+  }
+
+  private decodeOrdImage(fullTx: any): string | null {
+    for (const vin of fullTx?.vin || []) {
+      const script = vin.witness ? parseTaproot(vin.witness)?.scriptPath?.script : null;
+      if (!script || !script.includes('0063036f7264')) {
+        continue;
+      }
+      const inscriptions = this.ordApiService.decodeInscriptions(script) || [];
+      const insc = inscriptions.find((i) =>
+        (i.content_type_str || '').startsWith('image/') && i.body?.length && !i.is_cropped && !i.content_encoding_str);
+      if (insc) {
+        const blobUrl = URL.createObjectURL(new Blob([insc.body as BlobPart], { type: insc.content_type_str }));
+        this.ordBlobUrls.push(blobUrl);
+        return blobUrl;
+      }
+    }
+    return null;
+  }
+
+  private settleOrdContent(txid: string, generation: number, blobUrl: string | null, failed = false): void {
+    this.ordActive--;
+    if (generation === this.ordGeneration && this.ordContentUrls[txid] === null) {
+      if (blobUrl) {
+        this.ordContentUrls[txid] = this.sanitizer.bypassSecurityTrustUrl(blobUrl);
+      } else {
+        delete this.ordContentUrls[txid]; // not an image: the square stays plain
+        if (failed) {
+          this.ordChecked.delete(txid); // a failed fetch may be retried later
+        }
+      }
+      this.scheduleOrdFlush();
+    }
+    this.pumpOrdQueue();
+  }
+
+  // results arrive one by one; hand them to the graph in batches
+  private scheduleOrdFlush(): void {
+    if (this.ordFlushTimer == null) {
+      this.ordFlushTimer = setTimeout(() => {
+        this.ordFlushTimer = null;
+        this.flushOrdContent();
+      }, 120);
+    }
+  }
+
+  private flushOrdContent(): void {
+    this.ordContentUrls = { ...this.ordContentUrls };
+    this.cd.markForCheck();
+  }
+
+  // the view moved to another projected block: drop what is still waiting
+  private resetOrdQueue(): void {
+    this.ordGeneration++;
+    this.ordQueue = [];
+    for (const txid of Object.keys(this.ordContentUrls)) {
+      if (this.ordContentUrls[txid] === null) {
+        delete this.ordContentUrls[txid];
+        this.ordChecked.delete(txid);
+      }
+    }
+    this.flushOrdContent();
   }
 
   replaceBlock(transactionsStripped: TransactionStripped[]): void {
