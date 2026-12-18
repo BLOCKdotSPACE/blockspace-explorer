@@ -19,6 +19,8 @@ import { parseTaproot } from '@app/shared/transaction.utils';
 // the graph lays at most 600 media tiles over a block
 const MAX_ORD_TILES = 600;
 const ORD_FETCH_CONCURRENCY = 6;
+// a transaction that could not be fetched is asked for again after these waits
+const ORD_FETCH_RETRY_DELAYS_MS = [2000, 5000, 15_000];
 
 @Component({
   selector: 'app-mempool-block-overview',
@@ -53,11 +55,20 @@ export class MempoolBlockOverviewComponent implements OnInit, OnDestroy, OnChang
   // are unknown to ord, so the projected block decodes envelopes client-side
   // (null = fetch pending, the square shows a spinner)
   ordContentUrls: { [txid: string]: string | SafeUrl | null } = {};
+  // every image decoded so far, kept for the life of the view: a transaction
+  // that leaves the block and comes back (or is met again in a neighbouring
+  // block) gets its image at once, without another fetch
+  private ordImages: Map<string, SafeUrl> = new Map();
+  // transactions already asked about: queued, being fetched, or known to
+  // carry no image. Anything else flagged as an inscription still needs a look.
   private ordChecked: Set<string> = new Set();
+  private ordFetching: Set<string> = new Set();
+  private ordAttempts: Map<string, number> = new Map();
+  private ordRetryTimers: Set<ReturnType<typeof setTimeout>> = new Set();
   private ordBlobUrls: string[] = [];
   private ordQueue: string[] = [];
   private ordActive = 0;
-  private ordGeneration = 0;
+  private ordDestroyed = false;
   private ordFlushTimer: any = null;
 
   constructor(
@@ -148,9 +159,11 @@ export class MempoolBlockOverviewComponent implements OnInit, OnDestroy, OnChang
     this.blockSub.unsubscribe();
     this.timeLtrSubscription.unsubscribe();
     this.websocketService.stopTrackMempoolBlock();
-    this.ordGeneration++;
+    this.ordDestroyed = true;
     this.ordQueue = [];
     clearTimeout(this.ordFlushTimer);
+    this.ordRetryTimers.forEach((timer) => clearTimeout(timer));
+    this.ordRetryTimers.clear();
     this.ordBlobUrls.forEach((url) => URL.revokeObjectURL(url));
   }
 
@@ -162,12 +175,24 @@ export class MempoolBlockOverviewComponent implements OnInit, OnDestroy, OnChang
     let changed = false;
     for (const txid of removed) {
       if (txid in this.ordContentUrls) {
+        if (this.ordContentUrls[txid] === null) {
+          this.ordChecked.delete(txid); // left before its content was known: ask again if it returns
+        }
         delete this.ordContentUrls[txid];
         changed = true;
       }
     }
-    const candidates = (txs || [])
-      .filter((tx) => tx.flags && (BigInt(tx.flags) & TransactionFlags.inscription) && !this.ordChecked.has(tx.txid))
+    const flagged = (txs || []).filter((tx) => tx.flags && (BigInt(tx.flags) & TransactionFlags.inscription));
+    // already decoded (the transaction was here before): shown straight away
+    for (const tx of flagged) {
+      const image = this.ordImages.get(tx.txid);
+      if (image && this.ordContentUrls[tx.txid] !== image) {
+        this.ordContentUrls[tx.txid] = image;
+        changed = true;
+      }
+    }
+    const candidates = flagged
+      .filter((tx) => !this.ordImages.has(tx.txid) && !this.ordChecked.has(tx.txid))
       .sort((a, b) => b.vsize - a.vsize)
       .slice(0, MAX_ORD_TILES);
     for (const tx of candidates) {
@@ -188,11 +213,14 @@ export class MempoolBlockOverviewComponent implements OnInit, OnDestroy, OnChang
       if (this.ordContentUrls[txid] !== null) {
         continue; // left the block (or the view moved on) while queued
       }
-      const generation = this.ordGeneration;
+      if (this.ordFetching.has(txid)) {
+        continue; // left and came back while its fetch was under way: that answer will do
+      }
       this.ordActive++;
+      this.ordFetching.add(txid);
       this.electrsApiService.getTransaction$(txid).subscribe({
-        next: (fullTx) => this.settleOrdContent(txid, generation, this.decodeOrdImage(fullTx)),
-        error: () => this.settleOrdContent(txid, generation, null, true),
+        next: (fullTx) => this.settleOrdContent(txid, this.decodeOrdImage(fullTx)),
+        error: () => this.settleOrdContent(txid, null, true),
       });
     }
   }
@@ -215,18 +243,55 @@ export class MempoolBlockOverviewComponent implements OnInit, OnDestroy, OnChang
     return null;
   }
 
-  private settleOrdContent(txid: string, generation: number, blobUrl: string | null, failed = false): void {
+  private settleOrdContent(txid: string, blobUrl: string | null, failed = false): void {
     this.ordActive--;
-    if (generation === this.ordGeneration && this.ordContentUrls[txid] === null) {
-      if (blobUrl) {
-        this.ordContentUrls[txid] = this.sanitizer.bypassSecurityTrustUrl(blobUrl);
+    this.ordFetching.delete(txid);
+    if (this.ordDestroyed) {
+      return;
+    }
+    // a decoded image is kept whatever happened to the view meanwhile
+    const image = blobUrl ? this.sanitizer.bypassSecurityTrustUrl(blobUrl) : null;
+    if (image) {
+      this.ordImages.set(txid, image);
+    }
+    // an answer is an answer for whichever view is now waiting on this
+    // transaction, even if that is no longer the one that asked
+    const pending = this.ordContentUrls[txid] === null;
+    if (image) {
+      if (pending) {
+        this.ordContentUrls[txid] = image;
+        this.scheduleOrdFlush();
+      }
+    } else if (failed) {
+      // the transaction could not be fetched: a few spaced retries with the
+      // spinner still up, then the square is left plain and may be asked
+      // about again the next time the transaction turns up
+      const attempt = this.ordAttempts.get(txid) || 0;
+      if (pending && attempt < ORD_FETCH_RETRY_DELAYS_MS.length) {
+        this.ordAttempts.set(txid, attempt + 1);
+        const timer = setTimeout(() => {
+          this.ordRetryTimers.delete(timer);
+          if (this.ordContentUrls[txid] === null) {
+            this.ordQueue.push(txid);
+            this.pumpOrdQueue();
+          } else {
+            this.ordChecked.delete(txid);
+          }
+        }, ORD_FETCH_RETRY_DELAYS_MS[attempt]);
+        this.ordRetryTimers.add(timer);
       } else {
-        delete this.ordContentUrls[txid]; // not an image: the square stays plain
-        if (failed) {
-          this.ordChecked.delete(txid); // a failed fetch may be retried later
+        this.ordChecked.delete(txid);
+        if (pending) {
+          delete this.ordContentUrls[txid];
+          this.scheduleOrdFlush();
         }
       }
-      this.scheduleOrdFlush();
+    } else {
+      this.ordChecked.add(txid); // not an image: the square stays plain, and is not asked about again
+      if (pending) {
+        delete this.ordContentUrls[txid];
+        this.scheduleOrdFlush();
+      }
     }
     this.pumpOrdQueue();
   }
@@ -248,7 +313,6 @@ export class MempoolBlockOverviewComponent implements OnInit, OnDestroy, OnChang
 
   // the view moved to another projected block: drop what is still waiting
   private resetOrdQueue(): void {
-    this.ordGeneration++;
     this.ordQueue = [];
     for (const txid of Object.keys(this.ordContentUrls)) {
       if (this.ordContentUrls[txid] === null) {
