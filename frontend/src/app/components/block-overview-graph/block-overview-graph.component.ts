@@ -1,4 +1,4 @@
-import { Component, ElementRef, ViewChild, HostListener, Input, Output, EventEmitter, NgZone, AfterViewInit, OnDestroy, OnChanges } from '@angular/core';
+import { ChangeDetectorRef, Component, ElementRef, ViewChild, HostListener, Input, Output, EventEmitter, NgZone, AfterViewInit, OnDestroy, OnChanges } from '@angular/core';
 import { SafeUrl } from '@angular/platform-browser';
 import { TransactionStripped } from '@interfaces/node-api.interface';
 import { FastVertexArray } from '@components/block-overview-graph/fast-vertex-array';
@@ -13,7 +13,36 @@ import { Subscription } from 'rxjs';
 import { defaultColorFunction, setOpacity, defaultAuditColors, defaultColors, ageColorFunction, contrastColorFunction, contrastAuditColors, contrastColors } from '@components/block-overview-graph/utils';
 import { ActiveFilter, FilterMode, toFlags } from '@app/shared/filters.utils';
 import { detectWebGL } from '@app/shared/graphs.utils';
-import { isSvgUrl } from '@app/shared/image.utils';
+import { imageAvailability, isSvgUrl } from '@app/shared/image.utils';
+
+// One media tile over a transaction square. `url` is the content it shows
+// (null while the block's inscriptions are still being looked up); `src` is
+// what its <img> is given, which is nothing between a failed load and its retry.
+interface OrdOverlay {
+  txid: string;
+  left: number;
+  top: number;
+  size: number;
+  url: string | SafeUrl | null;
+  src: string | SafeUrl | null;
+  loaded: boolean;
+  native?: boolean;
+  attempts: number;
+}
+
+// How long to wait before asking for a failed tile's content again, by what
+// the content server said about it (see imageAvailability).
+const ORD_RETRY_DELAYS_MS: { [availability: string]: number[] } = {
+  // not an image: nothing to retry
+  'not-image': [],
+  // an image the browser would not render: one more look, then leave it
+  'image': [3000],
+  // no such content (yet): an ord server that is a block behind catches up in
+  // seconds; an inscription without a body never will
+  'missing': [2000, 5000, 15_000],
+  // the server could not answer (busy, gateway error, network): about two minutes
+  'unavailable': [2000, 4000, 8000, 15_000, 30_000, 60_000],
+};
 
 const unmatchedOpacity = 0.2;
 const unmatchedAuditColors = {
@@ -107,7 +136,10 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
     direction: 'left',
   };
 
-  ordOverlays: { txid: string; left: number; top: number; size: number; src: string | SafeUrl | null; loaded?: boolean; native?: boolean }[] = [];
+  ordOverlays: OrdOverlay[] = [];
+  // content that turned out not to be an image: its square stays plain
+  private ordNotImages = new Set<string | SafeUrl>();
+  private ordRetryTimers = new Set<ReturnType<typeof setTimeout>>();
 
   searchText: string;
   searchSubscription: Subscription;
@@ -121,6 +153,7 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
     readonly elRef: ElementRef,
     public stateService: StateService,
     private themeService: ThemeService,
+    private cd: ChangeDetectorRef,
   ) {
     this.webGlEnabled = this.stateService.isBrowser && detectWebGL();
     this.vertexArray = new FastVertexArray(512, TxSprite.dataSize);
@@ -185,9 +218,10 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
     // Rebuilds must carry per-tile state forward: Angular reuses the <img>
     // nodes (trackBy txid), and an already-complete image never fires `load`
     // again — a reset `loaded` flag would leave it invisible behind its
-    // spinner forever.
+    // spinner forever. A tile whose content is unchanged keeps its object,
+    // and with it a retry that is still waiting.
     const prev = new Map(this.ordOverlays.map(o => [o.txid, o]));
-    const overlays = [];
+    const overlays: OrdOverlay[] = [];
     for (const txid of Object.keys(this.ordContentUrls)) {
       const tx = this.scene.txs[txid];
       if (!tx || !tx.screenPosition || !tx.screenPosition.s) {
@@ -197,17 +231,16 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
       if (size < 5) {
         continue; // too small to see anything
       }
-      const src = this.ordContentUrls[txid];
+      const url = this.ordContentUrls[txid];
+      if (url && this.ordNotImages.has(url)) {
+        continue; // known not to be an image
+      }
       const old = prev.get(txid);
-      overlays.push({
-        txid,
-        left: tx.screenPosition.x / dpr,
-        top: (this.displayHeight - tx.screenPosition.y - tx.screenPosition.s) / dpr,
-        size,
-        src,
-        loaded: old?.src === src ? old.loaded : false,
-        native: old?.src === src ? old.native : undefined,
-      });
+      const overlay: OrdOverlay = old?.url === url ? old : { txid, left: 0, top: 0, size: 0, url, src: url, loaded: false, native: undefined, attempts: 0 };
+      overlay.left = tx.screenPosition.x / dpr;
+      overlay.top = (this.displayHeight - tx.screenPosition.y - tx.screenPosition.s) / dpr;
+      overlay.size = size;
+      overlays.push(overlay);
     }
     // biggest squares win if we have to cap the DOM node count
     overlays.sort((a, b) => b.size - a.size);
@@ -217,7 +250,7 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
     this.ordOverlays = overlays.slice(0, 600).sort((a, b) => (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : 0));
   }
 
-  onOrdOverlayLoaded(overlay: { src: string | SafeUrl | null; loaded?: boolean; native?: boolean }, event: Event): void {
+  onOrdOverlayLoaded(overlay: OrdOverlay, event: Event): void {
     overlay.loaded = true;
     // Nothing is ever painted that the artwork didn't draw itself: SVGs are
     // re-rendered with the whole square as their viewport (the vector paints
@@ -226,6 +259,7 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
       if (typeof overlay.src === 'string') {
         isSvgUrl(overlay.src).then((svg) => {
           overlay.native = svg;
+          this.cd.markForCheck();
         });
       } else {
         overlay.native = false; // blob previews (unconfirmed) render contained
@@ -233,8 +267,49 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
     }
   }
 
-  onOrdOverlayError(overlay: { txid: string }): void {
-    // non-image content (or a fetch failure) — drop the tile
+  // An <img> error does not say why. Content that is not an image (text,
+  // HTML, JSON...) never gets a tile; an image the server could not deliver
+  // this time (ord busy or behind, a gateway error, the network) is asked for
+  // again, spinner still up, before its square is given up as plain.
+  onOrdOverlayError(overlay: OrdOverlay): void {
+    const url = overlay.url;
+    overlay.src = null; // takes the failed <img> out; the spinner stays
+    if (typeof url !== 'string') {
+      this.dropOrdOverlay(overlay, true); // a decoded blob the browser will not render
+      return;
+    }
+    imageAvailability(url).then((availability) => {
+      if (overlay.url !== url || !this.ordOverlays.includes(overlay)) {
+        return; // the tile has gone or moved on meanwhile
+      }
+      const delays = ORD_RETRY_DELAYS_MS[availability];
+      if (overlay.attempts >= delays.length) {
+        // only what the server did deliver is written off for good; content
+        // it could not deliver gets a fresh start the next time the block is laid out
+        this.dropOrdOverlay(overlay, availability === 'not-image' || availability === 'image');
+        this.cd.markForCheck();
+        return;
+      }
+      // spread out, so a block full of failed tiles does not come back as one burst
+      const delay = delays[overlay.attempts++] * (0.75 + Math.random() * 0.5);
+      const timer = setTimeout(() => {
+        this.ordRetryTimers.delete(timer);
+        if (overlay.url === url && this.ordOverlays.includes(overlay)) {
+          overlay.src = url; // a new <img>, a new request
+          this.cd.markForCheck();
+        }
+      }, delay);
+      this.ordRetryTimers.add(timer);
+    });
+  }
+
+  private dropOrdOverlay(overlay: OrdOverlay, forGood: boolean): void {
+    if (forGood && overlay.url) {
+      if (this.ordNotImages.size > 20_000) {
+        this.ordNotImages.clear();
+      }
+      this.ordNotImages.add(overlay.url);
+    }
     this.ordOverlays = this.ordOverlays.filter(o => o !== overlay);
   }
 
@@ -257,6 +332,8 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
   }
 
   ngOnDestroy(): void {
+    this.ordRetryTimers.forEach((timer) => clearTimeout(timer));
+    this.ordRetryTimers.clear();
     if (this.animationFrameRequest) {
       cancelAnimationFrame(this.animationFrameRequest);
     }

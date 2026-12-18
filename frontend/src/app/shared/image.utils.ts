@@ -12,3 +12,26 @@ export async function isSvgUrl(url: string): Promise<boolean> {
     return false;
   }
 }
+
+// Why an <img> failed, which its error event does not say. One HEAD request
+// tells the cases apart: the content is there and is an image (the browser
+// could not render it), it is there and is something else (text, HTML, JSON:
+// not ours to draw), the server has no such content (404), or the server
+// could not answer this time (an error status, a timeout, no connection).
+export type ImageAvailability = 'image' | 'not-image' | 'missing' | 'unavailable';
+
+export async function imageAvailability(url: string): Promise<ImageAvailability> {
+  try {
+    // (no deadline on browsers without AbortSignal.timeout: the request still ends by itself)
+    const res = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout?.(20_000) });
+    if (res.status === 404) {
+      return 'missing';
+    }
+    if (!res.ok) {
+      return 'unavailable';
+    }
+    return (res.headers.get('content-type') || '').trim().toLowerCase().startsWith('image/') ? 'image' : 'not-image';
+  } catch (e) {
+    return 'unavailable';
+  }
+}
