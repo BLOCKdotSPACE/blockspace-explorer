@@ -1,3 +1,4 @@
+import { TransactionFlags } from '@app/shared/filters.utils';
 import { Component, OnInit, OnDestroy, ViewChildren, QueryList, ChangeDetectorRef } from '@angular/core';
 import { Location } from '@angular/common';
 import { ActivatedRoute, ParamMap, Params, Router } from '@angular/router';
@@ -58,7 +59,9 @@ export class BlockComponent implements OnInit, OnDestroy {
   latestBlocks: BlockExtended[] = [];
   oobFees: number = 0;
   strippedTransactions: TransactionStripped[];
-  ordContentUrls: { [txid: string]: string } | null = null;
+  // null = the square is known to carry an inscription but its content URL
+  // has not come back yet (shown as a spinner)
+  ordContentUrls: { [txid: string]: string | null } | null = null;
   accelerations: Acceleration[];
   overviewTransitionDirection: string;
   isLoadingOverview = true;
@@ -137,6 +140,18 @@ export class BlockComponent implements OnInit, OnDestroy {
   // inscription + counter content for this block, rendered inside the
   // transaction squares of the block visualization (local ord / counters services)
   fetchOrdContentUrls(height: number): void {
+    // the block summary already flags its inscription transactions: put the
+    // spinners up now instead of leaving the squares bare until ord answers
+    const pending: { [txid: string]: null } = {};
+    for (const tx of this.strippedTransactions || []) {
+      if (tx.flags && (BigInt(tx.flags) & TransactionFlags.inscription)) {
+        pending[tx.txid] = null;
+      }
+    }
+    if (!this.ordContentUrls && Object.keys(pending).length) {
+      this.ordContentUrls = pending;
+      this.cd.markForCheck();
+    }
     forkJoin([
       this.ordApiService.getBlockOrdContentUrls$(height),
       this.countersApiService.getCountersByTxid$().pipe(take(1)),
@@ -144,7 +159,7 @@ export class BlockComponent implements OnInit, OnDestroy {
       if (this.block?.height !== height) {
         return; // navigated away before the lookup came back
       }
-      const urls = { ...inscriptionUrls };
+      const urls: { [txid: string]: string } = { ...inscriptionUrls };
       countersByTxid.forEach((counters, txid) => {
         if (!urls[txid]) {
           const counter = counters.find((c) => c.block === height && (c.content_type || '').startsWith('image/'));
