@@ -114,7 +114,17 @@ class BitcoinApi implements AbstractBitcoinApi {
 
   /** @asyncUnsafe */
   async $getTxsForBlock(hash: string, fallbackToCore = false): Promise<IEsploraApi.Transaction[]> {
-    const verboseBlock: IBitcoinApi.VerboseBlock = await this.bitcoindClient.getBlock(hash, 2);
+    // Verbosity 3 carries every input's spent output, read from the block's
+    // undo data in the same call. Without it each input costs one
+    // getrawtransaction (thousands of sequential RPCs per block). Blocks
+    // whose undo data is unavailable (never-connected stale blocks) fall
+    // back to verbosity 2 and the per-input lookups.
+    let verboseBlock: IBitcoinApi.VerboseBlock;
+    try {
+      verboseBlock = await this.bitcoindClient.getBlock(hash, 3);
+    } catch (e) {
+      verboseBlock = await this.bitcoindClient.getBlock(hash, 2);
+    }
     const transactions: IEsploraApi.Transaction[] = [];
     for (const tx of verboseBlock.tx) {
       const converted = await this.$convertTransaction(tx, true, false, verboseBlock.confirmations === -1);
@@ -303,7 +313,7 @@ class BitcoinApi implements AbstractBitcoinApi {
       status: { confirmed: false },
     };
 
-    esploraTransaction.vout = transaction.vout.map((vout) => {
+    const convertVout = (vout: { value: number, scriptPubKey: IBitcoinApi.Vout['scriptPubKey'] }): IEsploraApi.Vout => {
       return {
         value: Math.round(vout.value * 100000000),
         scriptpubkey: vout.scriptPubKey.hex,
@@ -312,7 +322,9 @@ class BitcoinApi implements AbstractBitcoinApi {
         scriptpubkey_asm: vout.scriptPubKey.asm ? transactionUtils.convertScriptSigAsm(vout.scriptPubKey.hex) : '',
         scriptpubkey_type: this.translateScriptPubKeyType(vout.scriptPubKey.type),
       };
-    });
+    };
+
+    esploraTransaction.vout = transaction.vout.map(convertVout);
 
     esploraTransaction.vin = transaction.vin.map((vin) => {
       return {
@@ -327,6 +339,13 @@ class BitcoinApi implements AbstractBitcoinApi {
         inner_redeemscript_asm: '',
         inner_witnessscript_asm: '',
       };
+    });
+
+    // spent outputs supplied by the node (getblock verbosity 3)
+    transaction.vin.forEach((vin, i) => {
+      if (vin.prevout?.scriptPubKey) {
+        esploraTransaction.vin[i].prevout = convertVout(vin.prevout);
+      }
     });
 
     if (transaction.confirmations) {
@@ -445,10 +464,12 @@ class BitcoinApi implements AbstractBitcoinApi {
         transaction.vin[i].lazy = true;
         continue;
       }
-      const innerTx = await this.$getRawTransaction(transaction.vin[i].txid, false, false);
-      transaction.vin[i].prevout = innerTx.vout[transaction.vin[i].vout];
+      if (!transaction.vin[i].prevout) {
+        const innerTx = await this.$getRawTransaction(transaction.vin[i].txid, false, false);
+        transaction.vin[i].prevout = innerTx.vout[transaction.vin[i].vout];
+      }
       transactionUtils.addInnerScriptsToVin(transaction.vin[i]);
-      totalIn += innerTx.vout[transaction.vin[i].vout].value;
+      totalIn += (transaction.vin[i].prevout as IEsploraApi.Vout).value;
     }
     if (lazyPrevouts && transaction.vin.length > 12) {
       transaction.fee = -1;

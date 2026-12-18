@@ -92,6 +92,12 @@ export namespace IBitcoinApi {
     txinwitness?: string[];          //  (string) hex-encoded witness data
     coinbase?: string;
     is_pegin?: boolean;              //  (boolean) Elements peg-in
+    prevout?: {                      //  (json object) The spent output, only with getblock verbosity 3
+      generated: boolean;
+      height: number;
+      value: number;                 //  (numeric) The value in BTC
+      scriptPubKey: Vout['scriptPubKey'];
+    };
   }
 
   export interface Vout {
