@@ -32,9 +32,22 @@ const SERVICES_HOST = 'mempool.space';
 // Angular app can fetch inscription/counter content same-origin:
 //   /ord-api/*      -> ord server (OPI fleet) — /content/<id>, /inscription/<id> (JSON)
 //   /counters-api/* -> Bitcoin Counters prod server — /counters, /content/<n>
+// Each prefix has one or more targets, tried in order: a target that refuses
+// the connection, answers 5xx or sends no response headers within
+// LOCAL_TRY_TIMEOUT_MS is skipped and the next one is asked (GET/HEAD only).
+// ORD_UPSTREAMS / COUNTERS_UPSTREAMS = "host:port,host:port"; without them
+// the single ORD_HOST:ORD_PORT / COUNTERS_HOST:COUNTERS_PORT is used.
+function parseTargets(list, host, port) {
+  const targets = (list || '').split(',').map((s) => s.trim()).filter(Boolean).map((s) => {
+    const i = s.lastIndexOf(':');
+    return i === -1 ? { host: s, port: 80 } : { host: s.slice(0, i), port: parseInt(s.slice(i + 1), 10) };
+  }).filter((t) => t.host && t.port);
+  return targets.length ? targets : [{ host, port }];
+}
+const LOCAL_TRY_TIMEOUT_MS = parseInt(process.env.LOCAL_TRY_TIMEOUT_MS || '4000', 10);
 const LOCAL_UPSTREAMS = [
-  { prefix: '/ord-api/',      host: process.env.ORD_HOST      || '127.0.0.1', port: parseInt(process.env.ORD_PORT      || '80', 10) },
-  { prefix: '/counters-api/', host: process.env.COUNTERS_HOST || '127.0.0.1', port: parseInt(process.env.COUNTERS_PORT || '8081', 10) },
+  { prefix: '/ord-api/',      targets: parseTargets(process.env.ORD_UPSTREAMS,      process.env.ORD_HOST      || '127.0.0.1', parseInt(process.env.ORD_PORT      || '80', 10)) },
+  { prefix: '/counters-api/', targets: parseTargets(process.env.COUNTERS_UPSTREAMS, process.env.COUNTERS_HOST || '127.0.0.1', parseInt(process.env.COUNTERS_PORT || '8081', 10)) },
 ];
 
 const MIME = {
@@ -73,18 +86,37 @@ function proxyServices(req, res) {
   req.pipe(up);
 }
 
-function proxyLocal(req, res, target, targetPath) {
+function proxyLocal(req, res, targets, targetPath, i = 0) {
+  const target = targets[i];
+  // only bodiless requests can be replayed against the next target
+  const canRetry = (req.method === 'GET' || req.method === 'HEAD') && i + 1 < targets.length;
   const opts = { host: target.host, port: target.port, method: req.method,
                  path: targetPath, headers: { ...req.headers, host: `${target.host}:${target.port}` } };
+  let settled = false;
+  const next = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    up.destroy();
+    proxyLocal(req, res, targets, targetPath, i + 1);
+  };
   const up = http.request(opts, (r) => {
+    if (settled) { r.resume(); return; }
+    if (canRetry && (r.statusCode || 502) >= 500) { r.resume(); next(); return; }
+    settled = true;
+    clearTimeout(timer);
     res.writeHead(r.statusCode || 502, r.headers);
     r.pipe(res);
   });
+  const timer = canRetry ? setTimeout(next, LOCAL_TRY_TIMEOUT_MS) : null;
   up.on('error', (e) => {
+    if (settled) { if (!res.writableEnded && res.headersSent) res.end(); return; }
+    if (canRetry) { next(); return; }
+    settled = true;
     if (!res.headersSent) res.writeHead(502, {'content-type':'application/json'});
     res.end(JSON.stringify({ error: 'local upstream unreachable', detail: e.message }));
   });
-  req.pipe(up);
+  if (req.method === 'GET' || req.method === 'HEAD') up.end(); else req.pipe(up);
 }
 
 // The Angular build is LOCALISED: dist/mempool/browser/<locale>/index.html, 33
@@ -176,7 +208,7 @@ const server = http.createServer((req, res) => {
   if (u.startsWith('/api/'))            return proxy(req, res, '/api/v1/' + u.slice('/api/'.length));
   if (u === '/api')                     return proxy(req, res, '/api/v1');
   for (const t of LOCAL_UPSTREAMS) {
-    if (u.startsWith(t.prefix)) return proxyLocal(req, res, t, '/' + u.slice(t.prefix.length));
+    if (u.startsWith(t.prefix)) return proxyLocal(req, res, t.targets, '/' + u.slice(t.prefix.length));
   }
   return serveStatic(req, res);
 });
