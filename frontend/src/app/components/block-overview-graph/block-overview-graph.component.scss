@@ -54,11 +54,13 @@
     // artifact squares read as windows in the mosaic: raster margins sit on
     // the box colour, not the fee colour (native SVGs paint the whole tile
     // themselves and cover this entirely)
-    background: var(--box-bg);
+    // ...once the image is in. Until then the square keeps its fee colour
+    // under the spinner, and the window fades in together with the image.
+    background: transparent;
+    transition: background-color 300ms ease;
 
-    // content still being fetched: keep the fee colour, spinner on top
-    &.pending {
-      background: transparent;
+    &.loaded {
+      background: var(--box-bg);
     }
 
     img {
@@ -91,9 +93,14 @@
       border: 2px solid rgba(255, 255, 255, 0.2);
       border-top-color: rgba(255, 255, 255, 0.75);
       border-radius: 50%;
-      animation: ord-tile-spin 800ms linear infinite;
+      animation: ord-tile-spin 800ms linear infinite, ord-tile-spinner-in 250ms ease-out 150ms backwards;
     }
   }
+}
+
+// squares whose content resolves at once never show a spinner at all
+@keyframes ord-tile-spinner-in {
+  from { opacity: 0; }
 }
 
 @keyframes ord-tile-spin {

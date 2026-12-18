@@ -211,7 +211,10 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
     }
     // biggest squares win if we have to cap the DOM node count
     overlays.sort((a, b) => b.size - a.size);
-    this.ordOverlays = overlays.slice(0, 600);
+    // ...but the DOM order stays stable (by txid): tiles arriving or leaving
+    // must not move their neighbours' nodes, which restarts their spinner
+    // animation and makes the mosaic flicker while a block is loading
+    this.ordOverlays = overlays.slice(0, 600).sort((a, b) => (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : 0));
   }
 
   onOrdOverlayLoaded(overlay: { src: string | SafeUrl | null; loaded?: boolean; native?: boolean }, event: Event): void {
