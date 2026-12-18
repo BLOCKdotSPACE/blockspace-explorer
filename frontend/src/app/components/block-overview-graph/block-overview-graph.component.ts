@@ -313,7 +313,15 @@ export class BlockOverviewGraphComponent implements AfterViewInit, OnDestroy, On
     this.ordOverlays = this.ordOverlays.filter(o => o !== overlay);
   }
 
-  trackOrdOverlay(index: number, overlay: { txid: string }): string {
+  // the image the hover / selection tooltip shows for its transaction:
+  // whatever its square carries, including squares too small for a tile
+  get tooltipOrdUrl(): string | SafeUrl | null {
+    const tx = this.selectedTx || this.hoverTx;
+    const url = (tx && this.ordContentUrls) ? this.ordContentUrls[tx.txid] : null;
+    return (url && !this.ordNotImages.has(url)) ? url : null;
+  }
+
+    trackOrdOverlay(index: number, overlay: { txid: string }): string {
     return overlay.txid;
   }
 

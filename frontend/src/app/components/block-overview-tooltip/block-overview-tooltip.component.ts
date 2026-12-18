@@ -4,6 +4,7 @@ import { Price } from '@app/services/price.service';
 import { TransactionStripped } from '@interfaces/node-api.interface.js';
 import { Filter, FilterMode, TransactionFlags, toFilters } from '@app/shared/filters.utils';
 import { Block } from '@interfaces/electrs.interface.js';
+import { SafeUrl } from '@angular/platform-browser';
 
 @Component({
   selector: 'app-block-overview-tooltip',
@@ -20,6 +21,11 @@ export class BlockOverviewTooltipComponent implements OnChanges {
   @Input() blockConversion: Price;
   @Input() filterFlags: bigint | null = null;
   @Input() filterMode: FilterMode = 'and';
+  // inscription / counter image carried by the transaction, when there is one
+  @Input() previewUrl: string | SafeUrl | null = null;
+
+  previewLoaded = false;
+  previewFailed = false;
 
   txid = '';
   time: number = 0;
@@ -43,6 +49,10 @@ export class BlockOverviewTooltipComponent implements OnChanges {
   ) {}
 
   ngOnChanges(changes): void {
+    if (changes.previewUrl) {
+      this.previewLoaded = false;
+      this.previewFailed = false;
+    }
     if (changes.cursorPosition && changes.cursorPosition.currentValue) {
       let x = changes.cursorPosition.currentValue.x + 10;
       let y = changes.cursorPosition.currentValue.y + 10;
@@ -53,7 +63,14 @@ export class BlockOverviewTooltipComponent implements OnChanges {
           x = Math.max(0, parentBounds.width - elementBounds.width - 10);
         }
         if (y + elementBounds.height > parentBounds.height) {
-          y = y - elementBounds.height - 20;
+          const above = y - elementBounds.height - 20;
+          // Below the cursor does not fit inside the graph. Above it is the
+          // next choice; a tooltip too tall for that as well (one carrying a
+          // preview) hangs below the graph if the window has the room, and
+          // otherwise goes above, never past the top of the window.
+          if (above >= 0 || parentBounds.top + y + elementBounds.height > window.innerHeight - 10) {
+            y = Math.max(above, 10 - parentBounds.top);
+          }
         }
       }
       this.tooltipPosition = { x, y };
@@ -96,6 +113,16 @@ export class BlockOverviewTooltipComponent implements OnChanges {
 
       this.cd.markForCheck();
     }
+  }
+
+  onPreviewLoaded(): void {
+    this.previewLoaded = true;
+    this.cd.markForCheck();
+  }
+
+  onPreviewError(): void {
+    this.previewFailed = true; // not an image, or not available: no preview
+    this.cd.markForCheck();
   }
 
   getTooltipLeftPosition(): string {

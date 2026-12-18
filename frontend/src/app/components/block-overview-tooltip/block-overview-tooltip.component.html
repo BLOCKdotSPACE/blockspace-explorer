@@ -6,6 +6,9 @@
   [style.left]="getTooltipLeftPosition()"
   [style.top]="tooltipPosition.y + 'px'"
 >
+  <div class="ord-preview" *ngIf="tx && previewUrl && !previewFailed" [class.loaded]="previewLoaded">
+    <img [src]="previewUrl" alt="" decoding="async" (load)="onPreviewLoaded()" (error)="onPreviewError()">
+  </div>
   <table class="table-fixed">
     <tbody>
       <tr>
