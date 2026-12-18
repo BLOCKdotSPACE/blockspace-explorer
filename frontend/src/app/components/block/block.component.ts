@@ -88,6 +88,7 @@ export class BlockComponent implements OnInit, OnDestroy {
   currentQueryParams: Params;
 
   overviewSubscription: Subscription;
+  ordLookupSubscription: Subscription;
   canonicalSubscription: Subscription;
   accelerationsSubscription: Subscription;
   keyNavigationSubscription: Subscription;
@@ -140,6 +141,7 @@ export class BlockComponent implements OnInit, OnDestroy {
   // inscription + counter content for this block, rendered inside the
   // transaction squares of the block visualization (local ord / counters services)
   fetchOrdContentUrls(height: number): void {
+    this.ordLookupSubscription?.unsubscribe();
     // the block summary already flags its inscription transactions: put the
     // spinners up now instead of leaving the squares bare until ord answers
     const pending: { [txid: string]: null } = {};
@@ -148,19 +150,26 @@ export class BlockComponent implements OnInit, OnDestroy {
         pending[tx.txid] = null;
       }
     }
-    if (!this.ordContentUrls && Object.keys(pending).length) {
-      this.ordContentUrls = pending;
-      this.cd.markForCheck();
-    }
-    forkJoin([
-      this.ordApiService.getBlockOrdContentUrls$(height),
-      this.countersApiService.getCountersByTxid$().pipe(take(1)),
+    this.ordContentUrls = Object.keys(pending).length ? pending : null;
+    this.cd.markForCheck();
+
+    // ord trails the node by a few blocks at most: only a block near the tip
+    // is worth waiting minutes for
+    const tip = this.latestBlock?.height;
+    const nearTip = tip == null || height > tip - 6;
+    // The two lookups are independent: each is shown as soon as it answers,
+    // and neither can hold the other up. `undefined` = still asking; for the
+    // inscriptions, `null` = ord could not be asked. The spinners stay up
+    // exactly as long as the ord lookup is still running, never beyond it.
+    this.ordLookupSubscription = combineLatest([
+      this.ordApiService.getBlockOrdContentUrls$(height, nearTip).pipe(startWith(undefined)),
+      this.countersApiService.getCountersByTxid$().pipe(take(1), startWith(undefined)),
     ]).subscribe(([inscriptionUrls, countersByTxid]) => {
       if (this.block?.height !== height) {
-        return; // navigated away before the lookup came back
+        return; // a lookup for a block the page has left (the next block's lookup replaces it)
       }
-      const urls: { [txid: string]: string } = { ...inscriptionUrls };
-      countersByTxid.forEach((counters, txid) => {
+      const urls: { [txid: string]: string | null } = inscriptionUrls === undefined ? { ...pending } : { ...(inscriptionUrls || {}) };
+      countersByTxid?.forEach((counters, txid) => {
         if (!urls[txid]) {
           const counter = counters.find((c) => c.block === height && (c.content_type || '').startsWith('image/'));
           if (counter) {
@@ -230,6 +239,10 @@ export class BlockComponent implements OnInit, OnDestroy {
       switchMap((params: ParamMap) => {
         const blockHash: string = params.get('id') || '';
         this.block = undefined;
+        // the previous block's inscription content goes with it, whichever
+        // way this block is reached
+        this.ordLookupSubscription?.unsubscribe();
+        this.ordContentUrls = null;
         this.error = undefined;
         this.fees = undefined;
         this.oobFees = 0;
@@ -256,7 +269,6 @@ export class BlockComponent implements OnInit, OnDestroy {
           this.isLoadingBlock = true;
           this.isLoadingOverview = true;
           this.strippedTransactions = undefined;
-          this.ordContentUrls = null;
           this.blockAudit = undefined;
           this.accelerations = undefined;
 
@@ -536,6 +548,7 @@ export class BlockComponent implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     this.stateService.markBlock$.next({});
     this.overviewSubscription?.unsubscribe();
+    this.ordLookupSubscription?.unsubscribe();
     this.canonicalSubscription?.unsubscribe();
     this.accelerationsSubscription?.unsubscribe();
     this.keyNavigationSubscription?.unsubscribe();

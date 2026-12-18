@@ -1,6 +1,6 @@
 import { Injectable } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { catchError, map, Observable, of, shareReplay } from 'rxjs';
+import { catchError, map, Observable, of, shareReplay, timeout } from 'rxjs';
 
 // Bitcoin Counters — numbered inscriptions stored in witness data and owned
 // through Counterparty assets. Served by the local counters server (:8081),
@@ -18,6 +18,9 @@ export interface Counter {
   divisible: boolean;
 }
 
+// a counters server that never answers must not hold anything up
+const COUNTERS_TIMEOUT_MS = 20_000;
+
 @Injectable({
   providedIn: 'root'
 })
@@ -32,6 +35,7 @@ export class CountersApiService {
     if (!this.countersByTxid$) {
       // the server caps the default page at 120 — ask for everything
       this.countersByTxid$ = this.httpClient.get<{ counters: Counter[] }>('/counters-api/counters?limit=10000').pipe(
+        timeout(COUNTERS_TIMEOUT_MS),
         map((response) => {
           const byTxid = new Map<string, Counter[]>();
           for (const counter of response?.counters || []) {
@@ -44,7 +48,11 @@ export class CountersApiService {
           }
           return byTxid;
         }),
-        catchError(() => of(new Map<string, Counter[]>())),
+        catchError(() => {
+          // a failed or stalled lookup is not remembered: the next block asks again
+          this.countersByTxid$ = null;
+          return of(new Map<string, Counter[]>());
+        }),
         shareReplay(1),
       );
     }

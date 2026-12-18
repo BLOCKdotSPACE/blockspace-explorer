@@ -1,12 +1,22 @@
 import { Injectable } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { catchError, forkJoin, map, Observable, of, switchMap, tap } from 'rxjs';
+import { catchError, forkJoin, map, Observable, of, retry, switchMap, tap, throwError, timeout, timer } from 'rxjs';
 import { Inscription } from '@app/shared/ord/inscription.utils';
 import { Transaction } from '@interfaces/electrs.interface';
 import { getNextInscriptionMark, hexToBytes, extractInscriptionData } from '@app/shared/ord/inscription.utils';
 import { decipherRunestone, Runestone, Etching, UNCOMMON_GOODS } from '@app/shared/ord/rune.utils';
 import { ElectrsApiService } from '@app/services/electrs-api.service';
 
+
+// The block lookup carries every transaction of the block (megabytes), so a
+// slow connection gets a generous deadline per attempt.
+const ORD_BLOCK_TIMEOUT_MS = 60_000;
+// ord has not indexed the block yet: ask again for about five minutes.
+const ORD_BLOCK_NOT_INDEXED_DELAYS_MS = [1500, 2000, 3000, 4000, 5000, ...Array(28).fill(10_000)];
+// ord did not answer, or answered with an error: a few spaced retries.
+const ORD_BLOCK_ERROR_DELAYS_MS = [2000, 5000, 10_000, 20_000];
+
+class OrdBlockNotIndexedError extends Error {}
 
 @Injectable({
   providedIn: 'root'
@@ -18,14 +28,27 @@ export class OrdApiService {
     private httpClient: HttpClient,
   ) { }
 
-  // Inscription metadata (number, timestamp, sat...) from the local ord server,
-  // proxied same-origin at /ord-api by serve-native.js. Null when unindexed
-  // (e.g. unconfirmed tx) or when ord is unreachable.
   // All inscriptions revealed in a block, as a txid -> content URL map
-  // (first inscription per transaction). Empty map when ord is unreachable.
-  getBlockOrdContentUrls$(height: number): Observable<{ [txid: string]: string }> {
+  // (first inscription per transaction), from the local ord server, proxied
+  // same-origin at /ord-api by serve-native.js.
+  //
+  // An empty map means ord has indexed the block and it holds no
+  // inscriptions. Null means ord could not be asked: a failure is never
+  // reported as "no inscriptions".
+  //
+  // ord trails the node at the tip. For the first seconds to minutes after a
+  // block is mined it answers for that block from the node alone, with an
+  // empty inscription list (its own `best_height` is still below the block),
+  // or with 404. Neither says anything about the block's inscriptions: both
+  // are waited out for a block near the tip (`awaitIndexing`), and so are
+  // timeouts and upstream errors, before giving up.
+  getBlockOrdContentUrls$(height: number, awaitIndexing = true): Observable<{ [txid: string]: string } | null> {
     return this.httpClient.get<any>(`/ord-api/block/${height}`, { headers: { accept: 'application/json' } }).pipe(
+      timeout(ORD_BLOCK_TIMEOUT_MS),
       map((block) => {
+        if (typeof block?.best_height === 'number' && block.best_height < height) {
+          throw new OrdBlockNotIndexedError();
+        }
         const urls: { [txid: string]: string } = {};
         for (const id of block?.inscriptions || []) {
           const txid = id.slice(0, 64);
@@ -35,10 +58,19 @@ export class OrdApiService {
         }
         return urls;
       }),
-      catchError(() => of({})),
+      retry({
+        delay: (error, attempt) => {
+          const notIndexed = error instanceof OrdBlockNotIndexedError || error?.status === 404;
+          const delays = (notIndexed && awaitIndexing) ? ORD_BLOCK_NOT_INDEXED_DELAYS_MS : ORD_BLOCK_ERROR_DELAYS_MS;
+          return attempt <= delays.length ? timer(delays[attempt - 1]) : throwError(() => error);
+        },
+      }),
+      catchError(() => of(null)),
     );
   }
 
+  // Inscription metadata (number, timestamp, sat...) from the local ord
+  // server. Null when unindexed (e.g. unconfirmed tx) or when ord is unreachable.
   getInscriptionInfo$(inscriptionId: string): Observable<any> {
     return this.httpClient.get(`/ord-api/inscription/${inscriptionId}`, { headers: { accept: 'application/json' } }).pipe(
       catchError(() => of(null)),
